@@ -90,6 +90,7 @@ impl Storage for DiskStorage {
 
 fn main() {
     let wiki_dir = std::env::var("SHRIMPLET_DIR").unwrap_or_else(|_| ".".into());
+    let site_name = std::env::var("SHRIMPLET_NAME").unwrap_or_else(|_| "shrimplet".into());
     let storage = DiskStorage {
         root: PathBuf::from(wiki_dir),
     };
@@ -101,19 +102,20 @@ fn main() {
     let request_line = match parse_request_line(&mut reader) {
         Ok((m, p, v)) => {
             let line = format!("{m} {p} {v}");
-            match handle_parsed(&storage, &m, &p, &mut reader, &mut buf) {
+            let http11 = v.contains("1.1");
+            match handle_parsed(&storage, &site_name, &m, &p, http11, &mut reader, &mut buf) {
                 Ok(()) => {}
                 Err(e) => {
-                    eprintln!("shrimplet: {e}");
+                    log_err(&e.to_string());
                     buf.clear();
-                    let _ = write_response(&mut buf, 500, "Internal Server Error", "Internal server error.");
+                    let _ = write_response(&mut buf, http11, 500, "Internal Server Error", "Internal server error.");
                 }
             }
             line
         }
         Err(e) => {
-            eprintln!("shrimplet: {e}");
-            let _ = write_response(&mut buf, 400, "Bad Request", "Bad request.");
+            log_err(&e.to_string());
+            let _ = write_response(&mut buf, false, 400, "Bad Request", "Bad request.");
             "-".to_string()
         }
     };
@@ -130,13 +132,19 @@ fn parse_status_from_response(resp: &[u8]) -> u16 {
     s.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
+fn log_err(msg: &str) {
+    let line = format!("shrimplet: {msg}\n");
+    unsafe { libc::write(2, line.as_ptr() as *const libc::c_void, line.len()) };
+}
+
 fn log_request(request_line: &str, status: u16, size: usize) {
     let remote = std::env::var("REMOTE_HOST")
         .or_else(|_| std::env::var("REMOTE_ADDR"))
         .unwrap_or_else(|_| "-".to_string());
 
     let timestamp = now_clf();
-    eprintln!("{remote} - - [{timestamp}] \"{request_line}\" {status} {size}");
+    let line = format!("{remote} - - [{timestamp}] \"{request_line}\" {status} {size}\n");
+    unsafe { libc::write(2, line.as_ptr() as *const libc::c_void, line.len()) };
 }
 
 fn now_clf() -> String {
@@ -168,12 +176,18 @@ fn now_clf() -> String {
 
 fn handle_parsed(
     storage: &impl Storage,
+    site_name: &str,
     method: &str,
     raw_path: &str,
+    http11: bool,
     reader: &mut BufReader<impl Read>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let headers = parse_headers(reader)?;
+
+    if http11 && !headers.contains_key("host") {
+        return write_response(out, http11, 400, "Bad Request", "Missing Host header.");
+    }
 
     let path = percent_decode(raw_path);
     let path = path.trim_matches('/');
@@ -189,34 +203,34 @@ fn handle_parsed(
                 let params = parse_form_urlencoded(q);
                 if let Some(new_page) = params.get("new") {
                     if !new_page.is_empty() && is_safe_page_name(new_page) {
-                        return write_redirect(out, &format!("/{}/edit", percent_encode(new_page)));
+                        return write_redirect(out, http11, &format!("/{}/edit", percent_encode(new_page)));
                     }
                 }
             }
-            serve_index(storage, out)
+            serve_index(storage, site_name, http11, out)
         }
         ("GET", p) if p.ends_with("/edit") => {
             let page = p.trim_end_matches("/edit");
-            serve_edit(storage, page, out)
+            serve_edit(storage, http11, page, out)
         }
         ("POST", p) if p.ends_with("/save") => {
             let page = p.trim_end_matches("/save");
             let body = read_body(reader, &headers)?;
-            handle_save(storage, page, &body, out)
+            handle_save(storage, http11, page, &body, out)
         }
         ("POST", p) if p.ends_with("/upload") => {
             let page = p.trim_end_matches("/upload");
             let body = read_body(reader, &headers)?;
             let content_type = headers.get("content-type").cloned().unwrap_or_default();
-            handle_upload(storage, page, &content_type, &body, out)
+            handle_upload(storage, http11, page, &content_type, &body, out)
         }
         ("POST", p) if p.ends_with("/delete") => {
             let page = p.trim_end_matches("/delete");
-            handle_delete(storage, page, out)
+            handle_delete(storage, http11, page, out)
         }
-        ("GET", p) if p.starts_with("_files/") => serve_file(storage, p, out),
-        ("GET", p) => serve_page(storage, p, out),
-        _ => write_response(out, 405, "Method Not Allowed", "Method not allowed."),
+        ("GET", p) if p.starts_with("_files/") => serve_file(storage, http11, p, out),
+        ("GET", p) => serve_page(storage, http11, p, out),
+        _ => write_response(out, http11, 405, "Method Not Allowed", "Method not allowed."),
     }
 }
 
@@ -269,11 +283,12 @@ fn read_body(
 
 // --- Routing handlers ---
 
-fn serve_index(storage: &impl Storage, out: &mut impl Write) -> io::Result<()> {
+fn serve_index(storage: &impl Storage, site_name: &str, http11: bool, out: &mut impl Write) -> io::Result<()> {
     let pages = storage.list_pages()?;
+    let escaped = html_escape(site_name);
 
-    let mut body = String::from("<html><head><title>shrimplet</title></head><body>\n");
-    body.push_str("<h1>shrimplet</h1>\n");
+    let mut body = format!("<html><head><title>{escaped}</title></head><body>\n");
+    body.push_str(&format!("<h1>{escaped}</h1>\n"));
     if pages.is_empty() {
         body.push_str("<p>No pages yet.</p>\n");
     } else {
@@ -294,17 +309,17 @@ fn serve_index(storage: &impl Storage, out: &mut impl Write) -> io::Result<()> {
     body.push_str("</form>\n");
     body.push_str("</body></html>\n");
 
-    write_response(out, 200, "OK", &body)
+    write_response(out, http11, 200, "OK", &body)
 }
 
-fn serve_page(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::Result<()> {
+fn serve_page(storage: &impl Storage, http11: bool, page: &str, out: &mut impl Write) -> io::Result<()> {
     if !is_safe_page_name(page) {
-        return write_response(out, 400, "Bad Request", "Invalid page name.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid page name.");
     }
 
     let content = match storage.read_page(page)? {
         Some(c) => c,
-        None => return write_redirect(out, &format!("/{}/edit", percent_encode(page))),
+        None => return write_redirect(out, http11, &format!("/{}/edit", percent_encode(page))),
     };
 
     let rendered = render_markdown(&content);
@@ -313,7 +328,6 @@ fn serve_page(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::R
         "<html><head><title>{}</title></head><body>\n",
         html_escape(page)
     );
-    body.push_str(&format!("<h1>{}</h1>\n", html_escape(page)));
     body.push_str(&rendered);
     body.push_str("<hr>\n");
     body.push_str(&format!(
@@ -345,15 +359,15 @@ fn serve_page(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::R
     body.push_str("</form>\n");
     body.push_str("</body></html>\n");
 
-    write_response(out, 200, "OK", &body)
+    write_response(out, http11, 200, "OK", &body)
 }
 
-fn serve_edit(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::Result<()> {
+fn serve_edit(storage: &impl Storage, http11: bool, page: &str, out: &mut impl Write) -> io::Result<()> {
     if !is_safe_page_name(page) {
-        return write_response(out, 400, "Bad Request", "Invalid page name.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid page name.");
     }
 
-    let content = storage.read_page(page)?.unwrap_or_default();
+    let content = storage.read_page(page)?.unwrap_or_else(|| format!("# {page}\n"));
 
     let mut body = format!(
         "<html><head><title>Edit: {}</title></head><body>\n",
@@ -383,17 +397,18 @@ fn serve_edit(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::R
     body.push_str("</form>\n");
     body.push_str("</body></html>\n");
 
-    write_response(out, 200, "OK", &body)
+    write_response(out, http11, 200, "OK", &body)
 }
 
 fn handle_save(
     storage: &impl Storage,
+    http11: bool,
     page: &str,
     body: &[u8],
     out: &mut impl Write,
 ) -> io::Result<()> {
     if !is_safe_page_name(page) {
-        return write_response(out, 400, "Bad Request", "Invalid page name.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid page name.");
     }
 
     let body_str = String::from_utf8_lossy(body);
@@ -402,18 +417,19 @@ fn handle_save(
 
     storage.write_page(page, content)?;
 
-    write_redirect(out, &format!("/{}", percent_encode(page)))
+    write_redirect(out, http11, &format!("/{}", percent_encode(page)))
 }
 
 fn handle_upload(
     storage: &impl Storage,
+    http11: bool,
     page: &str,
     content_type: &str,
     body: &[u8],
     out: &mut impl Write,
 ) -> io::Result<()> {
     if !is_safe_page_name(page) {
-        return write_response(out, 400, "Bad Request", "Invalid page name.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid page name.");
     }
 
     let boundary = extract_boundary(content_type).ok_or_else(|| {
@@ -425,44 +441,48 @@ fn handle_upload(
     })?;
 
     if !is_safe_filename(&filename) {
-        return write_response(out, 400, "Bad Request", "Invalid filename.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid filename.");
     }
 
     storage.write_file(page, &filename, file_data)?;
 
-    write_redirect(out, &format!("/{}", percent_encode(page)))
+    write_redirect(out, http11, &format!("/{}", percent_encode(page)))
 }
 
-fn handle_delete(storage: &impl Storage, page: &str, out: &mut impl Write) -> io::Result<()> {
+fn handle_delete(storage: &impl Storage, http11: bool, page: &str, out: &mut impl Write) -> io::Result<()> {
     if !is_safe_page_name(page) {
-        return write_response(out, 400, "Bad Request", "Invalid page name.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid page name.");
     }
 
     storage.delete_page(page)?;
 
-    write_redirect(out, "/")
+    write_redirect(out, http11, "/")
 }
 
-fn serve_file(storage: &impl Storage, path: &str, out: &mut impl Write) -> io::Result<()> {
+fn serve_file(storage: &impl Storage, http11: bool, path: &str, out: &mut impl Write) -> io::Result<()> {
     let rest = path.strip_prefix("_files/").unwrap_or(path);
     let parts: Vec<&str> = rest.splitn(2, '/').collect();
     if parts.len() != 2 {
-        return write_response(out, 404, "Not Found", "File not found.");
+        return write_response(out, http11, 404, "Not Found", "File not found.");
     }
     let (page, filename) = (parts[0], parts[1]);
 
     if !is_safe_page_name(page) || !is_safe_filename(filename) {
-        return write_response(out, 400, "Bad Request", "Invalid path.");
+        return write_response(out, http11, 400, "Bad Request", "Invalid path.");
     }
 
     let data = match storage.read_file(page, filename)? {
         Some(d) => d,
-        None => return write_response(out, 404, "Not Found", "File not found."),
+        None => return write_response(out, http11, 404, "Not Found", "File not found."),
     };
 
     let mime = guess_mime(filename);
+    let version = if http11 { "HTTP/1.1" } else { "HTTP/1.0" };
 
-    write!(out, "HTTP/1.0 200 OK\r\n")?;
+    write!(out, "{version} 200 OK\r\n")?;
+    if http11 {
+        write!(out, "Connection: close\r\n")?;
+    }
     write!(out, "Content-Type: {mime}\r\n")?;
     write!(out, "Content-Length: {}\r\n", data.len())?;
     write!(out, "\r\n")?;
@@ -489,11 +509,16 @@ fn render_markdown(input: &str) -> String {
 
 fn write_response(
     out: &mut impl Write,
+    http11: bool,
     status: u16,
     reason: &str,
     body: &str,
 ) -> io::Result<()> {
-    write!(out, "HTTP/1.0 {status} {reason}\r\n")?;
+    let version = if http11 { "HTTP/1.1" } else { "HTTP/1.0" };
+    write!(out, "{version} {status} {reason}\r\n")?;
+    if http11 {
+        write!(out, "Connection: close\r\n")?;
+    }
     write!(out, "Content-Type: text/html\r\n")?;
     write!(out, "Content-Length: {}\r\n", body.len())?;
     write!(out, "\r\n")?;
@@ -501,9 +526,13 @@ fn write_response(
     out.flush()
 }
 
-fn write_redirect(out: &mut impl Write, location: &str) -> io::Result<()> {
+fn write_redirect(out: &mut impl Write, http11: bool, location: &str) -> io::Result<()> {
+    let version = if http11 { "HTTP/1.1" } else { "HTTP/1.0" };
     let body = format!("<html><body><a href=\"{location}\">Moved here</a></body></html>");
-    write!(out, "HTTP/1.0 302 Found\r\n")?;
+    write!(out, "{version} 302 Found\r\n")?;
+    if http11 {
+        write!(out, "Connection: close\r\n")?;
+    }
     write!(out, "Location: {location}\r\n")?;
     write!(out, "Content-Type: text/html\r\n")?;
     write!(out, "Content-Length: {}\r\n", body.len())?;
@@ -630,6 +659,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn is_safe_page_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
+        && !name.starts_with('_')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -722,8 +752,9 @@ mod tests {
     fn request(req: &str, storage: &impl Storage) -> Vec<u8> {
         let mut reader = BufReader::new(req.as_bytes());
         let mut out = Vec::new();
-        let (method, path, _version) = parse_request_line(&mut reader).unwrap();
-        let _ = handle_parsed(storage, &method, &path, &mut reader, &mut out);
+        let (method, path, version) = parse_request_line(&mut reader).unwrap();
+        let http11 = version.contains("1.1");
+        let _ = handle_parsed(storage, "test wiki", &method, &path, http11, &mut reader, &mut out);
         out
     }
 
@@ -772,6 +803,8 @@ mod tests {
         assert!(!is_safe_page_name("a\\b"));
         assert!(!is_safe_page_name("hello world"));
         assert!(!is_safe_page_name("café"));
+        assert!(!is_safe_page_name("_files"));
+        assert!(!is_safe_page_name("_anything"));
     }
 
     #[test]
@@ -1068,5 +1101,34 @@ mod tests {
         );
         let resp = request(&req, &store);
         assert_eq!(status_code(&resp), 400);
+    }
+
+    // --- HTTP/1.1 ---
+
+    #[test]
+    fn http11_response_version_and_connection_close() {
+        let store = MemStorage::new();
+        let resp = request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", &store);
+        let s = String::from_utf8_lossy(&resp);
+        assert!(s.starts_with("HTTP/1.1 200"));
+        assert!(s.contains("Connection: close"));
+    }
+
+    #[test]
+    fn http10_no_connection_header() {
+        let store = MemStorage::new();
+        let resp = request("GET / HTTP/1.0\r\n\r\n", &store);
+        let s = String::from_utf8_lossy(&resp);
+        assert!(s.starts_with("HTTP/1.0 200"));
+        assert!(!s.contains("Connection:"));
+    }
+
+    #[test]
+    fn http11_missing_host_returns_400() {
+        let store = MemStorage::new();
+        let resp = request("GET / HTTP/1.1\r\n\r\n", &store);
+        assert_eq!(status_code(&resp), 400);
+        let body = response_body(&resp);
+        assert!(body.contains("Missing Host"));
     }
 }
