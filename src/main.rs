@@ -89,7 +89,10 @@ impl Storage for DiskStorage {
 }
 
 fn main() {
-    let wiki_dir = std::env::var("SHRIMPLET_DIR").unwrap_or_else(|_| ".".into());
+    let wiki_dir = std::env::var("SHRIMPLET_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".".into());
     let site_name = std::env::var("SHRIMPLET_NAME").unwrap_or_else(|_| "shrimplet".into());
     let storage = DiskStorage {
         root: PathBuf::from(wiki_dir),

@@ -1,0 +1,5 @@
+# Shrimplet wiki server configuration
+# See shrimplet(1) for details.
+
+# Site name shown on the index page
+#SHRIMPLET_NAME="shrimplet"

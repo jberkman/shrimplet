@@ -20,6 +20,7 @@ assets = [
     ["dist/shrimplet.socket", "lib/systemd/system/", "644"],
     ["dist/shrimplet@.service", "lib/systemd/system/", "644"],
     ["README.md", "usr/share/doc/shrimplet/", "644"],
+    ["dist/shrimplet.default", "etc/default/shrimplet", "644"],
 ]
-conf-files = ["/lib/systemd/system/shrimplet@.service"]
+conf-files = ["/lib/systemd/system/shrimplet@.service", "/etc/default/shrimplet"]
 systemd-units = { unit-name = "shrimplet", enable = false, start = false }

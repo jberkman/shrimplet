@@ -6,9 +6,8 @@ Type=oneshot
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
+EnvironmentFile=-/etc/default/shrimplet
 ExecStart=/usr/bin/shrimplet
-Environment=SHRIMPLET_DIR=/var/lib/shrimplet
-Environment=SHRIMPLET_NAME=shrimplet
 DynamicUser=yes
 StateDirectory=shrimplet
-ReadWritePaths=/var/lib/shrimplet
+WorkingDirectory=/var/lib/shrimplet
