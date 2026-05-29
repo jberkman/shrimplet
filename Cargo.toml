@@ -2,7 +2,24 @@
 name = "shrimplet"
 version = "0.1.0"
 edition = "2024"
+description = "Minimal inetd-style wiki server"
+license = "MIT"
+authors = ["Jacob Berkman <jcb@87k.net>"]
+repository = "https://github.com/jcb/shrimplet"
 
 [dependencies]
 libc = "0.2"
 pulldown-cmark = "0.13"
+
+[package.metadata.deb]
+maintainer = "Jacob Berkman <jcb@87k.net>"
+section = "web"
+priority = "optional"
+assets = [
+    ["target/release/shrimplet", "usr/bin/", "755"],
+    ["dist/shrimplet.socket", "lib/systemd/system/", "644"],
+    ["dist/shrimplet@.service", "lib/systemd/system/", "644"],
+    ["README.md", "usr/share/doc/shrimplet/", "644"],
+]
+conf-files = ["/lib/systemd/system/shrimplet@.service"]
+systemd-units = { unit-name = "shrimplet", enable = false, start = false }
